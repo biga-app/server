@@ -2,7 +2,10 @@ package service
 
 import (
 	"context"
+	"slices"
 	"time"
+
+	"github.com/biga-app/server/internal/store"
 )
 
 // CleanupResult reports what a retention sweep did.
@@ -20,10 +23,12 @@ type CleanupResult struct {
 }
 
 const (
-	// deleteBatch is how many sessions one sweep removes.
+	// deleteBatch is how many sessions are removed at a time.
 	deleteBatch = 200
-	// orphanBatch is how many orphaned blobs one sweep removes.
+	// orphanBatch is how many orphaned blobs are removed at a time.
 	orphanBatch = 1000
+	// maxBatches bounds one sweep; what is left waits for the next.
+	maxBatches = 50
 	// defaultOrphanAfter is how long unreferenced uploads are kept, long
 	// enough for a slow first upload to finish.
 	defaultOrphanAfter = 24 * time.Hour
@@ -49,42 +54,77 @@ func (s *Service) Cleanup(ctx context.Context) (CleanupResult, error) {
 	return res, err
 }
 
-// deleteExpired removes sessions past retention. A session's objects go first:
-// if that fails the session is left for the next sweep, since deleting its
-// rows would strand the objects.
+// deleteExpired removes sessions past retention, a batch at a time. A session
+// whose objects cannot be deleted is skipped for the rest of the sweep, so it
+// does not hold up the ones behind it.
 func (s *Service) deleteExpired(ctx context.Context, now time.Time) (int64, error) {
-	ids, err := s.store.Q().ExpiredSessionIDs(ctx, now.Add(-s.opts.Retention), s.opts.Protected, deleteBatch)
-	if err != nil {
-		return 0, err
+	cutoff, skip := now.Add(-s.opts.Retention), slices.Clone(s.opts.Protected)
+	var deleted int64
+	for range maxBatches {
+		ids, err := s.store.Q().ExpiredSessionIDs(ctx, cutoff, skip, deleteBatch)
+		if err != nil || len(ids) == 0 {
+			return deleted, err
+		}
+		removable, stuck := s.deleteSessionObjects(ctx, ids)
+		skip = append(skip, stuck...)
+		n, err := s.store.Q().DeleteSessions(ctx, removable)
+		deleted += n
+		if err != nil || len(ids) < deleteBatch {
+			return deleted, err
+		}
 	}
-	removable := ids[:0]
+	return deleted, nil
+}
+
+// deleteSessionObjects removes the sessions' objects ahead of their rows, since
+// deleting the rows first would strand the objects. It reports which sessions
+// can go and which have to stay.
+func (s *Service) deleteSessionObjects(ctx context.Context, ids []string) (removable, stuck []string) {
 	for _, id := range ids {
 		if err := s.store.DeleteObjects(ctx, id); err != nil {
 			s.log.Error("delete session objects", "session", id, "error", err)
+			stuck = append(stuck, id)
 			continue
 		}
 		removable = append(removable, id)
 	}
-	if len(removable) == 0 {
-		return 0, nil
-	}
-	return s.store.Q().DeleteSessions(ctx, removable)
+	return removable, stuck
 }
 
-// deleteOrphans removes blobs that were uploaded but never referenced. Rows go
-// first and only the ones still unreferenced at that moment, so content a late
-// request has just claimed is never taken from under it.
+// deleteOrphans removes blobs that were uploaded but never referenced, a batch
+// at a time.
 func (s *Service) deleteOrphans(ctx context.Context, now time.Time) (int64, error) {
 	after := s.opts.OrphanAfter
 	if after <= 0 {
 		after = defaultOrphanAfter
 	}
-	q := s.store.Q()
-	refs, err := q.UnattachedBlobs(ctx, now.Add(-after), "", orphanBatch)
-	if err != nil || len(refs) == 0 {
-		return 0, err
+	var deleted int64
+	for range maxBatches {
+		n, err := s.deleteOrphanBatch(ctx, now.Add(-after))
+		deleted += n
+		if err != nil || n < orphanBatch {
+			return deleted, err
+		}
 	}
-	gone, err := q.DeleteBlobs(ctx, refs)
+	return deleted, nil
+}
+
+// deleteOrphanBatch removes rows first and only the ones still unreferenced at
+// that moment, so content a late request has just claimed is never taken from
+// under it. The rows and the storage they give back change together.
+func (s *Service) deleteOrphanBatch(ctx context.Context, cutoff time.Time) (int64, error) {
+	var gone []store.BlobRef
+	err := s.store.Tx(ctx, func(q *store.Queries) error {
+		refs, err := q.UnattachedBlobs(ctx, cutoff, "", orphanBatch)
+		if err != nil {
+			return err
+		}
+		if err := q.LockSessions(ctx, sessionsOf(refs)); err != nil {
+			return err
+		}
+		gone, err = q.DeleteBlobs(ctx, refs)
+		return err
+	})
 	if err != nil {
 		return 0, err
 	}
@@ -92,6 +132,15 @@ func (s *Service) deleteOrphans(ctx context.Context, now time.Time) (int64, erro
 		s.log.Error("delete orphaned objects", "count", len(gone), "error", err)
 	}
 	return int64(len(gone)), nil
+}
+
+func sessionsOf(refs []store.BlobRef) []string {
+	ids := make([]string, len(refs))
+	for i, r := range refs {
+		ids[i] = r.SessionID
+	}
+	slices.Sort(ids)
+	return slices.Compact(ids)
 }
 
 // RunCleanup sweeps every interval until ctx is done.

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"compress/gzip"
 	"encoding/json"
+	"io"
 	"mime"
 	"net/http"
 	"strconv"
@@ -109,7 +110,7 @@ func respondJSONPrivate(w http.ResponseWriter, r *http.Request, status int, data
 func writeProto(w http.ResponseWriter, r *http.Request, status int, msg proto.Message, compressible bool) {
 	body, err := proto.Marshal(msg)
 	if err != nil {
-		http.Error(w, `{"ok":false,"error":{"code":bigav1.ErrorCodeInternalError,"message":"An unexpected error occurred."}}`, http.StatusInternalServerError)
+		failEncoding(w)
 		return
 	}
 	writeBody(w, r, status, protoType, body, compressible)
@@ -120,10 +121,17 @@ func writeJSON(w http.ResponseWriter, r *http.Request, status int, v any, compre
 	enc := json.NewEncoder(&buf)
 	enc.SetEscapeHTML(false)
 	if err := enc.Encode(v); err != nil {
-		http.Error(w, `{"ok":false,"error":{"code":bigav1.ErrorCodeInternalError,"message":"An unexpected error occurred."}}`, http.StatusInternalServerError)
+		failEncoding(w)
 		return
 	}
 	writeBody(w, r, status, "application/json; charset=utf-8", buf.Bytes(), compressible)
+}
+
+func failEncoding(w http.ResponseWriter) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(http.StatusInternalServerError)
+	_, _ = io.WriteString(w, `{"ok":false,"error":{"code":"`+bigav1.ErrorCodeInternalError+`","message":"An unexpected error occurred."}}`+"\n")
 }
 
 func writeBody(w http.ResponseWriter, r *http.Request, status int, contentType string, body []byte, compressible bool) {
@@ -153,12 +161,21 @@ func acceptsGzip(r *http.Request) bool {
 	for _, v := range r.Header.Values("Accept-Encoding") {
 		for enc := range strings.SplitSeq(v, ",") {
 			name, params, _ := strings.Cut(strings.TrimSpace(enc), ";")
-			if strings.EqualFold(strings.TrimSpace(name), "gzip") && !strings.Contains(strings.ReplaceAll(params, " ", ""), "q=0") {
-				return true
+			if strings.EqualFold(strings.TrimSpace(name), "gzip") {
+				return !refused(params)
 			}
 		}
 	}
 	return false
+}
+
+func refused(params string) bool {
+	value, ok := strings.CutPrefix(strings.ToLower(strings.ReplaceAll(params, " ", "")), "q=")
+	if !ok {
+		return false
+	}
+	quality, err := strconv.ParseFloat(value, 64)
+	return err == nil && quality == 0
 }
 
 // retryAfter sets a Retry-After header in whole seconds, at least one.

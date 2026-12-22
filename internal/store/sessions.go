@@ -47,6 +47,17 @@ func (q *Queries) LockSession(ctx context.Context, id string) (SessionRow, error
 	return scanSession(q.db.QueryRow(ctx, `SELECT `+sessionColumns+` FROM sessions WHERE id = $1 FOR UPDATE`, id))
 }
 
+// LockSessions locks several session rows until the transaction ends, always in
+// the same order. Like every writer, a sweep takes this lock before it touches
+// anything the sessions own, so the two cannot deadlock.
+func (q *Queries) LockSessions(ctx context.Context, ids []string) error {
+	if len(ids) == 0 {
+		return nil
+	}
+	_, err := q.db.Exec(ctx, `SELECT id FROM sessions WHERE id = ANY($1) ORDER BY id FOR UPDATE`, ids)
+	return err
+}
+
 // InsertSession creates a session, reporting false (and no error) if one
 // with the same ID already exists.
 func (q *Queries) InsertSession(ctx context.Context, id, title string, description, groupID *string, tokenHash []byte, encrypted bool) (SessionRow, bool, error) {

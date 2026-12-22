@@ -20,10 +20,6 @@ func (s *Service) Session(ctx context.Context, id string) (wire.Session, error) 
 	return s.view(row), nil
 }
 
-// Authorize checks that token may write to session id. Handlers call it
-// before reading a request body, so an unauthorized client cannot make the
-// server decompress and parse megabytes; every write re-checks under the
-// session lock.
 // Encrypted reports whether a session holds sealed content.
 func (s *Service) Encrypted(ctx context.Context, id string) (bool, error) {
 	row, err := s.store.Q().Session(ctx, id)
@@ -33,6 +29,10 @@ func (s *Service) Encrypted(ctx context.Context, id string) (bool, error) {
 	return row.Encrypted, nil
 }
 
+// Authorize checks that token may write to session id. Handlers call it
+// before reading a request body, so an unauthorized client cannot make the
+// server decompress and parse megabytes; every write re-checks under the
+// session lock.
 func (s *Service) Authorize(ctx context.Context, id, token string) error {
 	row, err := s.store.Q().Session(ctx, id)
 	if err != nil {

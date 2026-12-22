@@ -299,41 +299,6 @@ func (q *Queries) Blobs(ctx context.Context, sessionID string, hashes []string) 
 	return out, nil
 }
 
-// HeadContents maps hash to content for every current text file.
-func (q *Queries) HeadContents(ctx context.Context, sessionID string) (map[string]string, error) {
-	rows, err := q.db.Query(ctx, `
-		SELECT DISTINCT b.hash, b.content, b.compression, b."binary", b.location <> 'db'
-		FROM files f
-		JOIN blobs b ON b.session_id = f.session_id AND b.hash = f.hash
-		WHERE f.session_id = $1 AND NOT b."binary"`, sessionID)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var found []storedBlob
-	for rows.Next() {
-		var r storedBlob
-		if err := rows.Scan(&r.hash, &r.data, &r.codec, &r.binary, &r.remote); err != nil {
-			return nil, err
-		}
-		found = append(found, r)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	rows.Close()
-	if err := q.fetch(ctx, sessionID, found); err != nil {
-		return nil, err
-	}
-	out := make(map[string]string, len(found))
-	for _, r := range found {
-		if out[r.hash], err = decompress(r.data, r.codec); err != nil {
-			return nil, err
-		}
-	}
-	return out, nil
-}
-
 // ExistingBlobs reports which of the hashes the session already has a blob for.
 func (q *Queries) ExistingBlobs(ctx context.Context, sessionID string, hashes []string) (map[string]bool, error) {
 	out := make(map[string]bool, len(hashes))

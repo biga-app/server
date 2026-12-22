@@ -27,6 +27,7 @@ type Limiter interface {
 type Memory struct {
 	mu      sync.Mutex
 	windows map[string]*window
+	pruneAt int
 	now     func() time.Time
 }
 
@@ -41,7 +42,7 @@ const pruneThreshold = 10_000
 
 // NewMemory returns an empty in-memory limiter.
 func NewMemory() *Memory {
-	return &Memory{windows: make(map[string]*window), now: time.Now}
+	return &Memory{windows: make(map[string]*window), pruneAt: pruneThreshold, now: time.Now}
 }
 
 // Allow implements [Limiter].
@@ -49,12 +50,8 @@ func (m *Memory) Allow(_ context.Context, key string, limit int, d time.Duration
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	now := m.now()
-	if len(m.windows) > pruneThreshold {
-		for k, w := range m.windows {
-			if !w.resetAt.After(now) {
-				delete(m.windows, k)
-			}
-		}
+	if len(m.windows) > m.pruneAt {
+		m.prune(now)
 	}
 	w, ok := m.windows[key]
 	if !ok || !w.resetAt.After(now) {
@@ -66,6 +63,17 @@ func (m *Memory) Allow(_ context.Context, key string, limit int, d time.Duration
 		return true, 0
 	}
 	return false, w.resetAt.Sub(now)
+}
+
+// prune drops expired windows. The next sweep waits until the map has doubled,
+// so its cost stays spread over the requests that grew it.
+func (m *Memory) prune(now time.Time) {
+	for k, w := range m.windows {
+		if !w.resetAt.After(now) {
+			delete(m.windows, k)
+		}
+	}
+	m.pruneAt = max(pruneThreshold, 2*len(m.windows))
 }
 
 // Exceeded implements [Limiter].

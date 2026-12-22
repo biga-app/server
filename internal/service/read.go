@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"path"
 	"slices"
 	"strconv"
 	"strings"
@@ -71,7 +72,7 @@ func (s *Service) readState(ctx context.Context, q *store.Queries, id string) (*
 		totalBytes += head.Size
 	}
 	if totalBytes <= s.opts.EagerMaxBytes && len(heads) <= s.opts.EagerMaxFiles {
-		if state.Contents, err = q.HeadContents(ctx, id); err != nil {
+		if state.Contents, err = s.headContents(ctx, q, row, heads); err != nil {
 			return nil, err
 		}
 		state.Mode = wire.ModeEager
@@ -79,22 +80,56 @@ func (s *Service) readState(ctx context.Context, q *store.Queries, id string) (*
 	return state, nil
 }
 
-func currentTree(snapshot []byte, heads []store.HeadFile) (json.RawMessage, error) {
-	if len(heads) > 0 {
-		var stored struct{ Name, Path string }
-		if err := json.Unmarshal(snapshot, &stored); err != nil {
-			return nil, err
+// headContents maps hash to content for every current text file, through the
+// cache: everyone who opens a session asks for the same files.
+func (s *Service) headContents(ctx context.Context, q *store.Queries, sess store.SessionRow, heads []store.HeadFile) (map[string]string, error) {
+	hashes := make([]string, 0, len(heads))
+	for _, head := range heads {
+		if !head.Binary {
+			hashes = append(hashes, head.Hash)
 		}
-		tree := treeFromHeads(heads)
-		tree.Name, tree.Path = stored.Name, stored.Path
-		return json.Marshal(tree)
 	}
+	slices.Sort(hashes)
+	blobs, err := s.readBlobs(ctx, q, sess, slices.Compact(hashes))
+	if err != nil {
+		return nil, err
+	}
+	contents := make(map[string]string, len(blobs))
+	for hash, blob := range blobs {
+		if !blob.Binary {
+			contents[hash] = blob.Content
+		}
+	}
+	return contents, nil
+}
+
+func currentTree(snapshot []byte, heads []store.HeadFile) (json.RawMessage, error) {
 	var root wire.FileNode
 	if err := json.Unmarshal(snapshot, &root); err != nil {
 		return nil, err
 	}
+	if len(heads) > 0 {
+		tree := treeFromHeads(heads, ignoredFolders(&root))
+		tree.Name, tree.Path = root.Name, root.Path
+		return json.Marshal(tree)
+	}
 	removeSnapshotFiles(&root)
 	return json.Marshal(&root)
+}
+
+// ignoredFolders lists the folders a snapshot shows without their contents.
+func ignoredFolders(dir *wire.FileNode) []string {
+	var paths []string
+	for _, child := range dir.Children {
+		switch {
+		case child.Type != wire.NodeDirectory:
+		case child.Ignored:
+			paths = append(paths, child.Path)
+		default:
+			paths = append(paths, ignoredFolders(child)...)
+		}
+	}
+	return paths
 }
 
 func removeSnapshotFiles(dir *wire.FileNode) {
@@ -208,8 +243,9 @@ func summaries(id string, rows []store.CheckpointRow) []wire.CheckpointSummary {
 }
 
 // treeFromHeads builds a sorted tree from flat head files, creating the
-// directories their paths imply.
-func treeFromHeads(heads []store.HeadFile) *wire.FileNode {
+// directories their paths imply. Ignored folders are added as empty stubs
+// unless a current file has taken their place.
+func treeFromHeads(heads []store.HeadFile, ignored []string) *wire.FileNode {
 	root := &wire.FileNode{Type: wire.NodeDirectory}
 	dirs := map[string]*wire.FileNode{"": root}
 	var dirFor func(p string) *wire.FileNode
@@ -227,7 +263,9 @@ func treeFromHeads(heads []store.HeadFile) *wire.FileNode {
 		dirs[p] = d
 		return d
 	}
+	files := make(map[string]bool, len(heads))
 	for _, h := range heads {
+		files[h.Path] = true
 		parent, name := "", h.Path
 		if i := strings.LastIndexByte(h.Path, '/'); i >= 0 {
 			parent, name = h.Path[:i], h.Path[i+1:]
@@ -237,8 +275,22 @@ func treeFromHeads(heads []store.HeadFile) *wire.FileNode {
 			Type: wire.NodeFile, Name: name, Path: h.Path, Size: h.Size, Hash: h.Hash, Binary: h.Binary,
 		})
 	}
+	for _, p := range ignored {
+		if dirs[p] == nil && !underFile(files, p) {
+			dirFor(p).Ignored = true
+		}
+	}
 	sortTree(root)
 	return root
+}
+
+func underFile(files map[string]bool, p string) bool {
+	for ; p != "." && p != "/"; p = path.Dir(p) {
+		if files[p] {
+			return true
+		}
+	}
+	return false
 }
 
 // sortTree orders every directory's children: directories first, then by
